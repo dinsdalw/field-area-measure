@@ -27,7 +27,9 @@
     areaUnit: "acres",
     lengthUnit: "feet",
     basemap: "satellite",
-    rotateCompass: true
+    rotateCompass: true,
+    offlineRetentionDays: 365,        // "forever" or a day count
+    offlineMaxBytes: 1073741824       // 1 GB
   };
 
   const ACCURACY_GOOD_M = 5;
@@ -208,6 +210,239 @@
     localStorage.setItem("fam-settings", JSON.stringify(settings));
   }
 
+  // ------------------------------------------------------ offline tile cache
+  // Map tiles the user explicitly downloads for a small area are kept in
+  // IndexedDB (localStorage can't hold binary data at this scale) so they
+  // can still be drawn with no signal. Normal panning/zooming only *reads*
+  // this cache; only the explicit "Download Offline Map" action writes to it.
+  const OFFLINE_DB_NAME = "fam-tiles";
+  const OFFLINE_DB_VERSION = 1;
+  const OFFLINE_STORE = "tiles";
+  const OFFLINE_ZOOM_LEVELS_UP = 3;  // caches current zoom through +3, for precise tapping
+  const OFFLINE_MAX_TILES = 3000;    // guard against an accidental huge download
+
+  const BASEMAP_DEFS = {
+    satellite: {
+      template: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      subdomains: null,
+      maxZoom: 20,
+      attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics",
+      avgTileBytes: 20000
+    },
+    street: {
+      template: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+      subdomains: ["a", "b", "c"],
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors",
+      avgTileBytes: 8000
+    }
+  };
+
+  function activeBasemapKey() {
+    return settings.basemap === "street" ? "street" : "satellite";
+  }
+
+  function buildTileUrl(def, z, x, y) {
+    let url = def.template.replace("{z}", z).replace("{x}", x).replace("{y}", y);
+    if (def.subdomains) url = url.replace("{s}", def.subdomains[Math.abs(x + y) % def.subdomains.length]);
+    return url;
+  }
+
+  function tileId(layer, z, x, y) { return `${layer}/${z}/${x}/${y}`; }
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  let tileDbPromise = null;
+  function getTileDb() {
+    if (!("indexedDB" in window)) return Promise.reject(new Error("indexedDB unavailable"));
+    if (!tileDbPromise) {
+      tileDbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(OFFLINE_STORE)) {
+            const store = db.createObjectStore(OFFLINE_STORE, { keyPath: "id" });
+            store.createIndex("by_savedAt", "savedAt");
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    return tileDbPromise;
+  }
+
+  async function getTile(layer, z, x, y) {
+    try {
+      const db = await getTileDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(OFFLINE_STORE, "readonly");
+        const req = tx.objectStore(OFFLINE_STORE).get(tileId(layer, z, x, y));
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function putTile(layer, z, x, y, blob) {
+    const db = await getTileDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE, "readwrite");
+      tx.objectStore(OFFLINE_STORE).put({
+        id: tileId(layer, z, x, y), layer, z, x, y, blob, size: blob.size, savedAt: Date.now()
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  // Lightweight listing (no blobs) for usage stats and pruning.
+  async function allTileRecordsLight() {
+    const db = await getTileDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE, "readonly");
+      const out = [];
+      const req = tx.objectStore(OFFLINE_STORE).openCursor();
+      req.onsuccess = (e) => {
+        const cursor = e.target.result;
+        if (cursor) {
+          out.push({ id: cursor.value.id, size: cursor.value.size, savedAt: cursor.value.savedAt });
+          cursor.continue();
+        } else {
+          resolve(out);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function deleteTiles(ids) {
+    if (!ids.length) return;
+    const db = await getTileDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(OFFLINE_STORE, "readwrite");
+      const store = tx.objectStore(OFFLINE_STORE);
+      ids.forEach(id => store.delete(id));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function clearAllTiles() {
+    try {
+      const db = await getTileDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(OFFLINE_STORE, "readwrite");
+        tx.objectStore(OFFLINE_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) { /* nothing to clear */ }
+  }
+
+  function retentionMs() {
+    const days = settings.offlineRetentionDays;
+    if (days === "forever" || days == null) return Infinity;
+    return Number(days) * 24 * 60 * 60 * 1000;
+  }
+
+  // Drops tiles past the retention window, then evicts the oldest remaining
+  // tiles (regardless of age) until the total fits the configured storage cap.
+  async function pruneTileCache() {
+    if (!("indexedDB" in window)) return;
+    try {
+      const records = await allTileRecordsLight();
+      const now = Date.now();
+      const maxAge = retentionMs();
+      const expired = isFinite(maxAge) ? records.filter(r => now - r.savedAt > maxAge) : [];
+      const expiredIds = new Set(expired.map(r => r.id));
+      const remaining = records.filter(r => !expiredIds.has(r.id));
+      let totalBytes = remaining.reduce((s, r) => s + r.size, 0);
+      const maxBytes = Number(settings.offlineMaxBytes) || DEFAULT_SETTINGS.offlineMaxBytes;
+      const toDelete = expired.slice();
+      if (totalBytes > maxBytes) {
+        remaining.sort((a, b) => a.savedAt - b.savedAt);
+        for (const r of remaining) {
+          if (totalBytes <= maxBytes) break;
+          toDelete.push(r);
+          totalBytes -= r.size;
+        }
+      }
+      await deleteTiles(toDelete.map(r => r.id));
+    } catch (e) { /* IndexedDB unavailable or blocked — skip pruning */ }
+  }
+
+  // Standard slippy-map tile math (Web Mercator).
+  function lngToTileX(lng, z) {
+    return Math.floor((lng + 180) / 360 * Math.pow(2, z));
+  }
+  function latToTileY(lat, z) {
+    const rad = lat * Math.PI / 180;
+    return Math.floor((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2 * Math.pow(2, z));
+  }
+
+  function tilesForBoundsAtZoom(bounds, z) {
+    const maxIndex = Math.pow(2, z) - 1;
+    const clamp = (v) => Math.max(0, Math.min(maxIndex, v));
+    const minX = clamp(lngToTileX(bounds.getWest(), z));
+    const maxX = clamp(lngToTileX(bounds.getEast(), z));
+    const minY = clamp(latToTileY(bounds.getNorth(), z));
+    const maxY = clamp(latToTileY(bounds.getSouth(), z));
+    const tiles = [];
+    for (let x = minX; x <= maxX; x++) {
+      for (let y = minY; y <= maxY; y++) {
+        tiles.push({ z, x, y });
+      }
+    }
+    return tiles;
+  }
+
+  function planDownloadTiles(bounds, zFrom, zTo) {
+    let tiles = [];
+    for (let z = zFrom; z <= zTo; z++) tiles = tiles.concat(tilesForBoundsAtZoom(bounds, z));
+    return tiles;
+  }
+
+  // A Leaflet tile layer that reads cached tiles first (so a downloaded area
+  // still renders offline) and otherwise falls back to the network exactly
+  // as a normal L.TileLayer would. It never writes to the cache itself —
+  // that only happens via the explicit download flow below.
+  function makeCacheAwareTileLayer(key) {
+    const def = BASEMAP_DEFS[key];
+    const options = { maxZoom: def.maxZoom, attribution: def.attribution };
+    if (def.subdomains) options.subdomains = def.subdomains;
+    const Layer = L.TileLayer.extend({
+      createTile: function (coords, done) {
+        const img = document.createElement("img");
+        img.alt = "";
+        let settled = false;
+        const finish = (err) => { if (!settled) { settled = true; done(err || null, img); } };
+        const networkUrl = this.getTileUrl(coords);
+        getTile(key, coords.z, coords.x, coords.y).then((rec) => {
+          if (rec && rec.blob) {
+            const objUrl = URL.createObjectURL(rec.blob);
+            img.onload = () => { URL.revokeObjectURL(objUrl); finish(); };
+            img.onerror = () => { URL.revokeObjectURL(objUrl); finish(new Error("cached tile failed")); };
+            img.src = objUrl;
+          } else {
+            img.onload = () => finish();
+            img.onerror = () => finish(new Error("tile load error"));
+            img.src = networkUrl;
+          }
+        });
+        return img;
+      }
+    });
+    return new Layer(def.template, options);
+  }
+
   // ------------------------------------------------------------- geometry
   // Equirectangular projection around the shape's first vertex. Valid for
   // field-sized areas (well under city scale), avoids pulling in a full
@@ -280,15 +515,8 @@
     attributionControl: true
   });
 
-  const satelliteLayer = L.tileLayer(
-    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-    { maxZoom: 20, attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics" }
-  );
-
-  const streetLayer = L.tileLayer(
-    "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-    { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }
-  );
+  const satelliteLayer = makeCacheAwareTileLayer("satellite");
+  const streetLayer = makeCacheAwareTileLayer("street");
 
   function applyBasemap() {
     [satelliteLayer, streetLayer].forEach(l => map.removeLayer(l));
@@ -446,6 +674,7 @@
   }
 
   function updateResults() {
+    btnOffline.classList.toggle("hidden", mode !== null);
     const points = activePoints();
     const enough = points.length >= activeMinPoints();
     document.getElementById("btn-edit-draw").disabled = !enough;
@@ -575,6 +804,7 @@
   // -------------------------------------------------------------- mode UI
   const btnDraw = document.getElementById("btn-draw");
   const btnRecord = document.getElementById("btn-record");
+  const btnOffline = document.getElementById("btn-offline");
   const drawActions = document.getElementById("draw-actions");
   const recordActions = document.getElementById("record-actions");
 
@@ -1078,6 +1308,9 @@
     unitLengthSel.value = settings.lengthUnit;
     basemapSel.value = settings.basemap;
     rotateToggle.checked = settings.rotateCompass;
+    document.getElementById("offline-retention").value = String(settings.offlineRetentionDays);
+    document.getElementById("offline-max-storage").value = String(settings.offlineMaxBytes);
+    refreshOfflineUsageUI();
   }
 
   document.getElementById("btn-settings").addEventListener("click", () => {
@@ -1114,6 +1347,139 @@
     applyCompassRotation();
   });
 
+  const offlineRetentionSel = document.getElementById("offline-retention");
+  const offlineMaxStorageSel = document.getElementById("offline-max-storage");
+  const offlineUsageValueEl = document.getElementById("offline-usage-value");
+
+  async function refreshOfflineUsageUI() {
+    if (!("indexedDB" in window)) {
+      offlineUsageValueEl.textContent = "Not supported on this browser";
+      return;
+    }
+    try {
+      const records = await allTileRecordsLight();
+      const bytes = records.reduce((s, r) => s + r.size, 0);
+      offlineUsageValueEl.textContent = `${formatBytes(bytes)} (${records.length.toLocaleString()} tiles)`;
+    } catch (e) {
+      offlineUsageValueEl.textContent = "Unavailable";
+    }
+  }
+
+  offlineRetentionSel.addEventListener("change", () => {
+    settings.offlineRetentionDays = offlineRetentionSel.value === "forever"
+      ? "forever" : Number(offlineRetentionSel.value);
+    saveSettings();
+    pruneTileCache().then(refreshOfflineUsageUI);
+  });
+
+  offlineMaxStorageSel.addEventListener("change", () => {
+    settings.offlineMaxBytes = Number(offlineMaxStorageSel.value);
+    saveSettings();
+    pruneTileCache().then(refreshOfflineUsageUI);
+  });
+
+  document.getElementById("btn-offline-clear-all").addEventListener("click", async () => {
+    if (!confirm("Delete all cached offline maps from this device?")) return;
+    await clearAllTiles();
+    refreshOfflineUsageUI();
+    showToast("Offline maps cleared.");
+  });
+
+  // -------------------------------------------------------- offline download
+  const offlineModal = document.getElementById("offline-modal");
+  const offlineEstimateEl = document.getElementById("offline-estimate");
+  const offlineProgressEl = document.getElementById("offline-progress");
+  const offlineProgressFillEl = document.getElementById("offline-progress-fill");
+  const offlineProgressTextEl = document.getElementById("offline-progress-text");
+  const btnOfflineStart = document.getElementById("btn-offline-start");
+
+  let plannedDownloadTiles = [];
+  let downloadInProgress = false;
+  let downloadCancelled = false;
+
+  btnOffline.addEventListener("click", () => {
+    if (!("indexedDB" in window)) {
+      showToast("Offline map caching isn't supported on this device/browser.");
+      return;
+    }
+    if (downloadInProgress) {
+      showToast("A download is already in progress.");
+      return;
+    }
+    const def = BASEMAP_DEFS[activeBasemapKey()];
+    const z0 = Math.round(map.getZoom());
+    const zTo = Math.min(def.maxZoom, z0 + OFFLINE_ZOOM_LEVELS_UP);
+    plannedDownloadTiles = planDownloadTiles(map.getBounds(), z0, zTo);
+    const tooMany = plannedDownloadTiles.length > OFFLINE_MAX_TILES;
+    offlineEstimateEl.textContent = tooMany
+      ? `This view would need ${plannedDownloadTiles.length.toLocaleString()} tiles — zoom in a bit before downloading (max ${OFFLINE_MAX_TILES.toLocaleString()} per download).`
+      : `${plannedDownloadTiles.length.toLocaleString()} tiles across zoom ${z0}–${zTo} (~${formatBytes(plannedDownloadTiles.length * def.avgTileBytes)}).`;
+    btnOfflineStart.disabled = plannedDownloadTiles.length === 0 || tooMany;
+    offlineProgressEl.classList.add("hidden");
+    offlineProgressFillEl.style.width = "0%";
+    offlineModal.classList.remove("hidden");
+  });
+
+  document.getElementById("btn-offline-cancel").addEventListener("click", () => {
+    downloadCancelled = true;
+    offlineModal.classList.add("hidden");
+  });
+
+  btnOfflineStart.addEventListener("click", async () => {
+    const key = activeBasemapKey();
+    const def = BASEMAP_DEFS[key];
+    const tiles = plannedDownloadTiles;
+    downloadCancelled = false;
+    downloadInProgress = true;
+    btnOfflineStart.disabled = true;
+    offlineProgressEl.classList.remove("hidden");
+
+    let done = 0, failed = 0, bytes = 0;
+    const total = tiles.length;
+
+    async function fetchOne(t) {
+      try {
+        const res = await fetch(buildTileUrl(def, t.z, t.x, t.y), { mode: "cors" });
+        if (!res.ok) throw new Error("bad status");
+        const blob = await res.blob();
+        await putTile(key, t.z, t.x, t.y, blob);
+        bytes += blob.size;
+      } catch (e) {
+        failed++;
+      }
+      done++;
+      offlineProgressFillEl.style.width = `${Math.round((done / total) * 100)}%`;
+      offlineProgressTextEl.textContent = `${done} / ${total} tiles`;
+    }
+
+    // A handful of tiles in flight at once — much faster than one-at-a-time
+    // over a real connection, without opening hundreds of sockets at once.
+    const DOWNLOAD_CONCURRENCY = 6;
+    let nextIndex = 0;
+    async function worker() {
+      while (nextIndex < total && !downloadCancelled) {
+        await fetchOne(tiles[nextIndex++]);
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(DOWNLOAD_CONCURRENCY, total) }, worker)
+    );
+
+    await pruneTileCache();
+    await refreshOfflineUsageUI();
+    downloadInProgress = false;
+    btnOfflineStart.disabled = false;
+    offlineModal.classList.add("hidden");
+
+    if (downloadCancelled) {
+      showToast("Download cancelled.");
+    } else if (failed) {
+      showToast(`Downloaded ${done - failed} tiles (${failed} failed) — ${formatBytes(bytes)}.`);
+    } else {
+      showToast(`Downloaded ${done} tiles for offline use (${formatBytes(bytes)}).`);
+    }
+  });
+
   // ------------------------------------------------------------------ toast
   let toastTimer = null;
   function showToast(msg) {
@@ -1129,6 +1495,7 @@
   setRecordButtons();
   refreshEditButtons();
   updateResults();
+  pruneTileCache();
 
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", () => {

@@ -63,6 +63,9 @@
   <!-- Viewed-measurement info chip -->
   <div id="view-info" class="view-info hidden"></div>
 
+  <!-- Offline-map download trigger (hidden while drawing/recording) -->
+  <button id="btn-offline" class="fab-btn" title="Download this area for offline use">⬇️ Offline Map</button>
+
   <!-- Results panel -->
   <div id="results" class="results-panel">
     <div id="area-row" class="result-row">
@@ -126,6 +129,37 @@
         <input type="checkbox" id="toggle-compass-heading" checked />
       </div>
 
+      <h3 class="settings-subhead">Offline Maps</h3>
+
+      <label class="field-label" for="offline-retention">Keep cached maps for</label>
+      <select id="offline-retention">
+        <option value="30">30 days</option>
+        <option value="90">90 days</option>
+        <option value="180">180 days</option>
+        <option value="365">1 year</option>
+        <option value="730">2 years</option>
+        <option value="forever">Forever</option>
+      </select>
+
+      <label class="field-label" for="offline-max-storage">Max offline storage</label>
+      <select id="offline-max-storage">
+        <option value="104857600">100 MB</option>
+        <option value="268435456">250 MB</option>
+        <option value="536870912">500 MB</option>
+        <option value="1073741824">1 GB</option>
+        <option value="2147483648">2 GB</option>
+        <option value="5368709120">5 GB</option>
+      </select>
+
+      <div class="field-row">
+        <label>Offline maps cached</label>
+        <span id="offline-usage-value">—</span>
+      </div>
+
+      <div class="modal-buttons">
+        <button id="btn-offline-clear-all" class="secondary">Clear offline maps</button>
+      </div>
+
       <div class="modal-buttons">
         <button id="btn-settings-close">Done</button>
       </div>
@@ -153,6 +187,26 @@
       </div>
       <div class="modal-buttons">
         <button id="btn-type-cancel" class="secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Offline-map download modal -->
+  <div id="offline-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Download Offline Map</h2>
+      <p class="field-label" style="margin-top:0;">
+        Caches the area currently on screen at several zoom levels, so you can
+        still measure here without a signal.
+      </p>
+      <div id="offline-estimate" class="save-summary"></div>
+      <div id="offline-progress" class="offline-progress hidden">
+        <div class="offline-progress-bar"><div id="offline-progress-fill" class="offline-progress-fill"></div></div>
+        <div id="offline-progress-text" class="offline-progress-text"></div>
+      </div>
+      <div class="modal-buttons">
+        <button id="btn-offline-cancel" class="secondary">Cancel</button>
+        <button id="btn-offline-start">Download</button>
       </div>
     </div>
   </div>
