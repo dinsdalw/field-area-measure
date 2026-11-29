@@ -38,11 +38,18 @@
   // ---------------------------------------------------------------- state
   const settings = loadSettings();
   let mode = null;            // null | "draw" | "record"
-  let drawShapeType = "area"; // "area" | "path" — chosen when starting a new draw shape
+  let drawShapeType = "area"; // "area" | "path" | "application" — "application" only reachable by editing a saved one
   let drawPoints = [];        // [{lat,lng}]
+  let recordShapeType = "boundary"; // "boundary" | "path" | "application" — chosen when Record is tapped
+  let recordImplementWidthM = 0;    // swath width for an in-progress Application recording
   let recordPoints = [];
   let recording = false;
   let paused = false;
+  let recordStartTime = null; // ms epoch when Start was pressed
+  let recordPausedMs = 0;     // accumulated paused duration this session
+  let pauseStartedAt = null;  // ms epoch when the current pause began, else null
+  let recordEndTime = null;   // ms epoch when Finish was pressed; runtime freezes here
+  let wakeLock = null;        // Screen Wake Lock while recording, so the phone doesn't sleep
   let watchId = null;
   let lastAccuracyM = null;
   let deviceHeadingDeg = null;
@@ -50,9 +57,12 @@
   let browsePath = [];        // [] | [farm] | [farm,field] | [farm,field,block]
   let editMode = false;
   let selectedIndex = null;
-  let recordClosed = false;   // true once a recorded boundary has been Finished
+  let recordClosed = false;   // true once a recorded Boundary has been Finished
   let hasInitialCenter = false; // true once the map has centered on the user's first GPS fix
   let editingRef = null;      // {farm,field,block,id,label} when drawPoints came from a saved measurement
+  let editingImplementWidthM = null; // set alongside editingRef for an Application measurement
+  let editingRuntimeSec = null;      // historical stat from a saved Application record — not recomputable from edited points
+  let editingAvgSpeedMps = null;     // ditto
 
   // -------------------------------------------------------------- library
   // "Directories" are emulated as a Farm -> Field -> Block tree in
@@ -103,14 +113,16 @@
   }
 
   function measurementKmlPlacemark(m) {
-    const isPath = m.shapeType === "path";
+    const isLine = m.shapeType === "path" || m.shapeType === "application";
     const coords = m.points.map(p => `${p.lng},${p.lat},0`);
-    if (!isPath) coords.push(coords[0]); // KML requires a closed ring
-    const geometry = isPath
+    if (!isLine) coords.push(coords[0]); // KML requires a closed ring
+    const geometry = isLine
       ? `<LineString><tessellate>1</tessellate><coordinates>${coords.join(" ")}</coordinates></LineString>`
       : `<Polygon><outerBoundaryIs><LinearRing><coordinates>${coords.join(" ")}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
     const date = new Date(m.savedAt).toLocaleString();
-    const metrics = isPath
+    const metrics = m.shapeType === "application"
+      ? `${formatArea(m.areaM2)} covered · ${formatLength(m.perimeterM)} · ${formatDuration(m.runtimeSec || 0)} · ${formatSpeed(m.avgSpeedMps || 0)}`
+      : m.shapeType === "path"
       ? formatLength(m.perimeterM)
       : `${formatArea(m.areaM2)} · ${formatLength(m.perimeterM)}`;
     return `<Placemark><name>${escapeXml(m.label || date)}</name>` +
@@ -507,6 +519,34 @@
     return `${v.toLocaleString(undefined, { maximumFractionDigits: decimals })} ${u.label}`;
   }
 
+  function formatDuration(totalSeconds) {
+    const s = Math.max(0, Math.round(totalSeconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+    if (m > 0) return `${m}m ${String(sec).padStart(2, "0")}s`;
+    return `${sec}s`;
+  }
+
+  // Speed always shown as mph or km/h — whichever family the distance unit
+  // belongs to — since an implement-width unit like feet or meters would
+  // make for an awkward speed ("18,480 ft/h").
+  function formatSpeed(mps) {
+    const imperial = settings.lengthUnit === "feet" || settings.lengthUnit === "miles" || settings.lengthUnit === "yards";
+    return imperial ? `${(mps * 2.2369362921).toFixed(1)} mph` : `${(mps * 3.6).toFixed(1)} km/h`;
+  }
+
+  // Width prompts always use feet or meters — the actual implement-width
+  // unit in practice — regardless of the broader distance-unit setting.
+  function implementWidthUnitLabel() {
+    return (settings.lengthUnit === "meters" || settings.lengthUnit === "km") ? "m" : "ft";
+  }
+
+  function implementWidthToMeters(value) {
+    return implementWidthUnitLabel() === "m" ? value : value / LENGTH_UNITS.feet.factor;
+  }
+
   // ------------------------------------------------------------------ map
   const map = L.map("map", {
     center: [39.8283, -98.5795],
@@ -600,32 +640,48 @@
     }
   }
 
-  // A draw-mode "area" is a closed polygon; a "path" stays an open line.
-  // Record mode stays closed/open per recordClosed (set when Finished).
+  // The shape type currently loaded into whichever mode is active. Draw mode
+  // only ever starts "area" or "path" from scratch; "application" is only
+  // reachable by re-opening a saved Application record for editing.
+  function activeShapeType() {
+    if (mode === "draw") return drawShapeType;
+    if (mode === "record") return recordShapeType;
+    return null;
+  }
+
+  // A draw-mode "area" or a Finished record-mode "boundary" is a closed
+  // polygon; "path" and "application" always stay open lines.
   function isClosedShape() {
     if (mode === "draw") return drawShapeType === "area";
-    if (mode === "record") return recordClosed;
+    if (mode === "record") return recordShapeType === "boundary" && recordClosed;
     return false;
   }
 
+  // A plain open line with no extra metrics (area hidden, "Length" label).
   function isPathShape() {
-    return mode === "draw" && drawShapeType === "path";
+    return activeShapeType() === "path";
   }
 
-  // A path only needs 2 points to have a length; a polygon needs 3 for an area.
+  function isApplicationShape() {
+    return activeShapeType() === "application";
+  }
+
+  // A path/application only needs 2 points for a length; a polygon needs 3 for an area.
   function activeMinPoints() {
-    return isPathShape() ? 2 : 3;
+    return (isPathShape() || isApplicationShape()) ? 2 : 3;
   }
 
   function shapeNoun() {
-    return isPathShape() ? "path" : "polygon";
+    if (isApplicationShape()) return "application track";
+    if (isPathShape()) return "path";
+    return "polygon";
   }
 
   // Re-renders whichever point set is active, honoring editMode only for
   // that mode's layer group so a stale shape can't be dragged in the background.
   function renderAllShapes() {
     redrawShape(drawLayerGroup, drawPoints, drawShapeType === "area", mode === "draw" && editMode);
-    redrawShape(recordLayerGroup, recordPoints, recordClosed, mode === "record" && editMode);
+    redrawShape(recordLayerGroup, recordPoints, recordShapeType === "boundary" && recordClosed, mode === "record" && editMode);
   }
 
   function refreshEditButtons() {
@@ -673,6 +729,15 @@
     updateResults();
   }
 
+  // Runtime for a live Application recording: frozen at recordEndTime once
+  // Finished, otherwise ticking live off Date.now() minus any paused time.
+  function liveRuntimeSeconds() {
+    if (!recordStartTime) return 0;
+    const now = recordEndTime || Date.now();
+    const pausedTotal = recordPausedMs + (paused && pauseStartedAt ? now - pauseStartedAt : 0);
+    return Math.max(0, now - recordStartTime - pausedTotal) / 1000;
+  }
+
   function updateResults() {
     btnOffline.classList.toggle("hidden", mode !== null);
     const points = activePoints();
@@ -690,16 +755,39 @@
     resultsPanel.classList.remove("hidden");
 
     const isPath = isPathShape();
+    const application = isApplicationShape();
     document.getElementById("area-row").classList.toggle("hidden", isPath);
-    document.getElementById("result-perimeter-label").textContent = isPath ? "Length" : "Perimeter";
+    document.getElementById("runtime-row").classList.toggle("hidden", !application);
+    document.getElementById("speed-row").classList.toggle("hidden", !application);
+    drawActions.classList.toggle("tall-results", application);
+    recordActions.classList.toggle("tall-results", application);
+
+    document.getElementById("result-area-label").textContent = application ? "Area Covered" : "Area";
+    document.getElementById("result-perimeter-label").textContent =
+      application ? "Distance" : (isPath ? "Length" : "Perimeter");
 
     const closed = isClosedShape();
-    const area = closed ? polygonAreaM2(points) : 0;
-    const perim = perimeterM(points, closed);
+    const dist = perimeterM(points, closed);
+    let area;
+    if (application) {
+      const widthM = mode === "record" ? recordImplementWidthM : (editingImplementWidthM || 0);
+      area = dist * widthM;
+    } else {
+      area = closed ? polygonAreaM2(points) : 0;
+    }
     document.getElementById("result-area").textContent = formatArea(area);
-    document.getElementById("result-perimeter").textContent = formatLength(perim);
+    document.getElementById("result-perimeter").textContent = formatLength(dist);
     document.getElementById("result-points").textContent =
       `${points.length} point${points.length === 1 ? "" : "s"}`;
+
+    if (application) {
+      const runtimeSec = mode === "record" ? liveRuntimeSeconds() : (editingRuntimeSec || 0);
+      document.getElementById("result-runtime").textContent = formatDuration(runtimeSec);
+      const avgMps = mode === "record"
+        ? (runtimeSec > 0 ? dist / runtimeSec : 0)
+        : (editingAvgSpeedMps || 0);
+      document.getElementById("result-speed").textContent = formatSpeed(avgMps);
+    }
   }
 
   map.on("click", (e) => {
@@ -727,7 +815,7 @@
 
   document.getElementById("btn-clear").addEventListener("click", () => {
     drawPoints = [];
-    editingRef = null;
+    resetEditingApplicationState();
     setEditMode(false);
     renderAllShapes();
     updateResults();
@@ -752,24 +840,62 @@
     recFinish.classList.toggle("hidden", !recording);
   }
 
+  // Screen Wake Lock: a long boundary walk or spray pass can easily outlast
+  // the phone's screen-lock timeout, which would stop any on-screen ticking
+  // but more importantly risks the user thinking it stopped recording.
+  async function requestWakeLock() {
+    if (!("wakeLock" in navigator)) return;
+    try {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    } catch (e) { /* e.g. low battery or no permission — recording still works */ }
+  }
+
+  function releaseWakeLock() {
+    if (wakeLock) {
+      wakeLock.release().catch(() => {});
+      wakeLock = null;
+    }
+  }
+
+  // A hidden/backgrounded tab auto-releases the wake lock; re-acquire it if
+  // we come back while still (or again) recording.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && recording && !wakeLock) {
+      requestWakeLock();
+    }
+  });
+
   recStart.addEventListener("click", () => {
     recordPoints = [];
     recording = true;
     paused = false;
     recordClosed = false;
+    recordStartTime = Date.now();
+    recordPausedMs = 0;
+    pauseStartedAt = null;
+    recordEndTime = null;
     setEditMode(false);
     setRecordButtons();
     updateResults();
-    showToast("Recording started — walk the boundary.");
+    requestWakeLock();
+    showToast(recordShapeType === "application"
+      ? "Recording started — begin your pass."
+      : "Recording started — walk the boundary.");
   });
 
   recPause.addEventListener("click", () => {
     paused = true;
+    pauseStartedAt = Date.now();
     setRecordButtons();
     showToast("Paused. Resume to continue — the gap will be a straight line.");
   });
 
   recResume.addEventListener("click", () => {
+    if (pauseStartedAt) {
+      recordPausedMs += Date.now() - pauseStartedAt;
+      pauseStartedAt = null;
+    }
     paused = false;
     setRecordButtons();
   });
@@ -777,11 +903,13 @@
   recFinish.addEventListener("click", () => {
     recording = false;
     paused = false;
-    recordClosed = true;
+    recordClosed = recordShapeType === "boundary";
+    recordEndTime = Date.now();
     setRecordButtons();
     renderAllShapes();
     updateResults();
-    showToast("Boundary finished.");
+    releaseWakeLock();
+    showToast(recordShapeType === "boundary" ? "Boundary finished." : "Recording finished.");
   });
 
   recClear.addEventListener("click", () => {
@@ -789,9 +917,14 @@
     paused = false;
     recordPoints = [];
     recordClosed = false;
+    recordStartTime = null;
+    recordPausedMs = 0;
+    pauseStartedAt = null;
+    recordEndTime = null;
     setEditMode(false);
     setRecordButtons();
     updateResults();
+    releaseWakeLock();
   });
 
   function maybeRecordPoint(lat, lng) {
@@ -830,6 +963,15 @@
   }
 
   const typeModal = document.getElementById("type-modal");
+  const recordTypeModal = document.getElementById("record-type-modal");
+  const implementWidthModal = document.getElementById("implement-width-modal");
+
+  function resetEditingApplicationState() {
+    editingRef = null;
+    editingImplementWidthM = null;
+    editingRuntimeSec = null;
+    editingAvgSpeedMps = null;
+  }
 
   btnDraw.addEventListener("click", () => {
     if (mode === "draw" || drawPoints.length > 0) {
@@ -838,22 +980,67 @@
     }
     typeModal.classList.remove("hidden");
   });
-  btnRecord.addEventListener("click", () => setMode("record"));
+
+  btnRecord.addEventListener("click", () => {
+    if (mode === "record" || recordPoints.length > 0 || recording) {
+      setMode("record"); // already recording, or resuming an existing session — keep its type
+      return;
+    }
+    recordTypeModal.classList.remove("hidden");
+  });
 
   document.getElementById("btn-type-area").addEventListener("click", () => {
     drawShapeType = "area";
-    editingRef = null;
+    resetEditingApplicationState();
     typeModal.classList.add("hidden");
     setMode("draw");
   });
   document.getElementById("btn-type-path").addEventListener("click", () => {
     drawShapeType = "path";
-    editingRef = null;
+    resetEditingApplicationState();
     typeModal.classList.add("hidden");
     setMode("draw");
   });
   document.getElementById("btn-type-cancel").addEventListener("click", () => {
     typeModal.classList.add("hidden");
+  });
+
+  document.getElementById("btn-rectype-boundary").addEventListener("click", () => {
+    recordShapeType = "boundary";
+    recordTypeModal.classList.add("hidden");
+    setMode("record");
+  });
+  document.getElementById("btn-rectype-path").addEventListener("click", () => {
+    recordShapeType = "path";
+    recordTypeModal.classList.add("hidden");
+    setMode("record");
+  });
+  document.getElementById("btn-rectype-application").addEventListener("click", () => {
+    recordTypeModal.classList.add("hidden");
+    const input = document.getElementById("implement-width-input");
+    input.value = settings.lastImplementWidth || "";
+    document.getElementById("implement-width-unit").textContent = implementWidthUnitLabel();
+    implementWidthModal.classList.remove("hidden");
+  });
+  document.getElementById("btn-rectype-cancel").addEventListener("click", () => {
+    recordTypeModal.classList.add("hidden");
+  });
+
+  document.getElementById("btn-implement-width-cancel").addEventListener("click", () => {
+    implementWidthModal.classList.add("hidden");
+  });
+  document.getElementById("btn-implement-width-start").addEventListener("click", () => {
+    const value = parseFloat(document.getElementById("implement-width-input").value);
+    if (!(value > 0)) {
+      showToast("Enter a valid implement width.");
+      return;
+    }
+    recordShapeType = "application";
+    recordImplementWidthM = implementWidthToMeters(value);
+    settings.lastImplementWidth = value;
+    saveSettings();
+    implementWidthModal.classList.add("hidden");
+    setMode("record");
   });
 
   // ------------------------------------------------------- combo (type-or-pick)
@@ -939,10 +1126,20 @@
       saveLabelInput.value = "";
     }
     const closed = isClosedShape();
-    const perim = perimeterM(points, closed);
-    saveSummaryEl.textContent = isPathShape()
-      ? `${formatLength(perim)} · ${points.length} points`
-      : `${formatArea(polygonAreaM2(points))} · ${formatLength(perim)} · ${points.length} points`;
+    const dist = perimeterM(points, closed);
+    if (isApplicationShape()) {
+      const widthM = mode === "record" ? recordImplementWidthM : (editingImplementWidthM || 0);
+      const runtimeSec = mode === "record" ? liveRuntimeSeconds() : (editingRuntimeSec || 0);
+      const avgMps = mode === "record"
+        ? (runtimeSec > 0 ? dist / runtimeSec : 0)
+        : (editingAvgSpeedMps || 0);
+      saveSummaryEl.textContent =
+        `${formatArea(dist * widthM)} covered · ${formatLength(dist)} · ${formatDuration(runtimeSec)} · ${formatSpeed(avgMps)}`;
+    } else if (isPathShape()) {
+      saveSummaryEl.textContent = `${formatLength(dist)} · ${points.length} points`;
+    } else {
+      saveSummaryEl.textContent = `${formatArea(polygonAreaM2(points))} · ${formatLength(dist)} · ${points.length} points`;
+    }
     saveModal.classList.remove("hidden");
   }
 
@@ -962,10 +1159,11 @@
       showToast(`Add at least ${minPts} points before saving.`);
       return;
     }
-    const shapeType = mode === "draw" ? drawShapeType : "area";
+    const shapeType = mode === "draw" ? drawShapeType : recordShapeType;
     const closed = isClosedShape();
     const wasEditing = !!editingRef;
     const label = saveLabelInput.value.trim();
+    const dist = perimeterM(points, closed);
     const record = {
       id: wasEditing ? editingRef.id : "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
       savedAt: new Date().toISOString(),
@@ -973,9 +1171,19 @@
       shapeType,
       label,
       points: points.map(p => ({ lat: p.lat, lng: p.lng })),
-      areaM2: shapeType === "area" ? polygonAreaM2(points) : 0,
-      perimeterM: perimeterM(points, closed)
+      areaM2: closed ? polygonAreaM2(points) : 0,
+      perimeterM: dist
     };
+    if (shapeType === "application") {
+      const widthM = mode === "record" ? recordImplementWidthM : (editingImplementWidthM || 0);
+      const runtimeSec = mode === "record" ? liveRuntimeSeconds() : (editingRuntimeSec || 0);
+      record.implementWidthM = widthM;
+      record.areaM2 = dist * widthM;
+      record.runtimeSec = runtimeSec;
+      record.avgSpeedMps = mode === "record"
+        ? (runtimeSec > 0 ? dist / runtimeSec : 0)
+        : (editingAvgSpeedMps || 0);
+    }
     if (wasEditing) {
       const farmNode = library.farms[editingRef.farm];
       const fieldNode = farmNode && farmNode.fields[editingRef.field];
@@ -1103,7 +1311,9 @@
       if (!measurements.length) browseListEl.innerHTML = '<div class="browse-empty">No measurements yet.</div>';
       measurements.forEach(m => {
         const date = new Date(m.savedAt).toLocaleString();
-        const metrics = m.shapeType === "path"
+        const metrics = m.shapeType === "application"
+          ? `${formatArea(m.areaM2)} covered · ${formatDuration(m.runtimeSec || 0)}`
+          : m.shapeType === "path"
           ? formatLength(m.perimeterM)
           : `${formatArea(m.areaM2)} · ${formatLength(m.perimeterM)}`;
         addBrowseRow(m.label || date, `${metrics} · ${date}`,
@@ -1129,13 +1339,16 @@
     browseModal.classList.add("hidden");
 
     drawPoints = m.points.map(p => ({ lat: p.lat, lng: p.lng }));
-    drawShapeType = m.shapeType === "path" ? "path" : "area";
+    drawShapeType = m.shapeType === "path" ? "path" : m.shapeType === "application" ? "application" : "area";
     editingRef = { farm: pathArr[0], field: pathArr[1], block: pathArr[2], id: m.id, label: m.label || "" };
+    editingImplementWidthM = m.implementWidthM || 0;
+    editingRuntimeSec = m.runtimeSec || 0;
+    editingAvgSpeedMps = m.avgSpeedMps || 0;
 
     mode = "draw";
     btnDraw.classList.add("active");
     btnRecord.classList.remove("active");
-    btnDraw.textContent = drawShapeType === "path" ? "📏 Path" : "📐 Area";
+    btnDraw.textContent = drawShapeType === "path" ? "📏 Path" : drawShapeType === "application" ? "🚜 Application" : "📐 Area";
     drawActions.classList.remove("hidden");
     recordActions.classList.add("hidden");
 
@@ -1160,7 +1373,7 @@
     closeBtn.textContent = "✕";
     closeBtn.addEventListener("click", () => {
       drawPoints = [];
-      editingRef = null;
+      resetEditingApplicationState();
       setEditMode(false);
       mode = null;
       btnDraw.classList.remove("active");

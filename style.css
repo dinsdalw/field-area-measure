@@ -69,6 +69,12 @@ html, body {
 
 .action-bar.hidden { display: none; }
 
+/* Results panel grows by two rows for Application tracking (area covered,
+   runtime, speed); lift the action bar so it never overlaps those rows. */
+.action-bar.tall-results {
+  bottom: calc(190px + env(safe-area-inset-bottom, 0px));
+}
+
 .action-bar button {
   background: rgba(20,20,20,0.8);
   color: #fff;
@@ -357,6 +363,19 @@ html, body {
   font-size: 11px;
   font-weight: 400;
   color: #aaa;
+}
+
+.type-choice-row-3 {
+  gap: 6px;
+}
+
+.type-choice-row-3 .type-choice-btn {
+  padding: 14px 4px;
+  font-size: 13px;
+}
+
+.type-choice-row-3 .type-choice-icon {
+  font-size: 22px;
 }
 
 .save-summary {

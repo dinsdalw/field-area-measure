@@ -69,12 +69,20 @@
   <!-- Results panel -->
   <div id="results" class="results-panel">
     <div id="area-row" class="result-row">
-      <span class="result-label">Area</span>
+      <span id="result-area-label" class="result-label">Area</span>
       <span id="result-area" class="result-value">0</span>
     </div>
     <div class="result-row">
       <span id="result-perimeter-label" class="result-label">Perimeter</span>
       <span id="result-perimeter" class="result-value">0</span>
+    </div>
+    <div id="runtime-row" class="result-row hidden">
+      <span class="result-label">Runtime</span>
+      <span id="result-runtime" class="result-value">0s</span>
+    </div>
+    <div id="speed-row" class="result-row hidden">
+      <span class="result-label">Avg Speed</span>
+      <span id="result-speed" class="result-value">0</span>
     </div>
     <div id="result-points" class="result-points">0 points</div>
   </div>
@@ -187,6 +195,42 @@
       </div>
       <div class="modal-buttons">
         <button id="btn-type-cancel" class="secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Record-type chooser -->
+  <div id="record-type-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Record</h2>
+      <p class="field-label" style="margin-top:0;">What are you recording?</p>
+      <div class="type-choice-row type-choice-row-3">
+        <button id="btn-rectype-boundary" class="type-choice-btn">
+          <span class="type-choice-icon">🧭</span>Boundary<br><span class="type-choice-sub">field edge</span>
+        </button>
+        <button id="btn-rectype-path" class="type-choice-btn">
+          <span class="type-choice-icon">📏</span>Path<br><span class="type-choice-sub">open line</span>
+        </button>
+        <button id="btn-rectype-application" class="type-choice-btn">
+          <span class="type-choice-icon">🚜</span>Application<br><span class="type-choice-sub">spray / plant</span>
+        </button>
+      </div>
+      <div class="modal-buttons">
+        <button id="btn-rectype-cancel" class="secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Implement-width prompt, before starting an Application recording -->
+  <div id="implement-width-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Implement Width</h2>
+      <p class="field-label" style="margin-top:0;">Width of the sprayer/planter swath.</p>
+      <label class="field-label" for="implement-width-input">Width (<span id="implement-width-unit">ft</span>)</label>
+      <input type="number" id="implement-width-input" min="0" step="0.1" inputmode="decimal" />
+      <div class="modal-buttons">
+        <button id="btn-implement-width-cancel" class="secondary">Cancel</button>
+        <button id="btn-implement-width-start">Start Recording</button>
       </div>
     </div>
   </div>
