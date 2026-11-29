@@ -590,6 +590,27 @@ html, body {
 }
 .toast.hidden { display: none; }
 
+/* A light pill (not the dark toast) so confidence can be read from text
+   color alone: near-black for a trustworthy fix, red when it can't be
+   verified or altitude is missing entirely. */
+.elevation-toast {
+  position: absolute;
+  bottom: 120px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(255,255,255,0.95);
+  color: #1a1a1a;
+  font-weight: 700;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 14px;
+  z-index: 1100;
+  max-width: 85vw;
+  text-align: center;
+}
+.elevation-toast.hidden { display: none; }
+.elevation-toast.low-confidence { color: #d32f2f; }
+
 /* ---------- Leaflet tweaks ---------- */
 .leaflet-control-attribution {
   font-size: 9px;

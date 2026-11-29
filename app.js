@@ -35,6 +35,10 @@
 
   const ACCURACY_GOOD_M = 5;
   const ACCURACY_FAIR_M = 15;
+  // Vertical GPS accuracy is typically worse than horizontal, and many
+  // devices/browsers don't report altitudeAccuracy at all (null) — treated
+  // as low-confidence rather than assumed good.
+  const ELEVATION_ACCURACY_GOOD_M = 20;
 
   // ---------------------------------------------------------------- state
   const settings = loadSettings();
@@ -1550,13 +1554,30 @@
   }
   startWatch();
 
+  let elevationToastTimer = null;
+  function showElevationReading(altitude, altitudeAccuracy) {
+    const el = document.getElementById("elevation-toast");
+    const hasAltitude = typeof altitude === "number" && isFinite(altitude);
+    const highConfidence = hasAltitude &&
+      typeof altitudeAccuracy === "number" && isFinite(altitudeAccuracy) &&
+      altitudeAccuracy <= ELEVATION_ACCURACY_GOOD_M;
+    el.textContent = hasAltitude ? `Elevation: ${formatLength(altitude)}` : "Elevation unavailable";
+    el.classList.toggle("low-confidence", !highConfidence);
+    el.classList.remove("hidden");
+    clearTimeout(elevationToastTimer);
+    elevationToastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+  }
+
   document.getElementById("btn-locate").addEventListener("click", () => {
     if (!("geolocation" in navigator)) {
       showToast("Geolocation isn't available.");
       return;
     }
     navigator.geolocation.getCurrentPosition(
-      (pos) => map.setView([pos.coords.latitude, pos.coords.longitude], 18),
+      (pos) => {
+        map.setView([pos.coords.latitude, pos.coords.longitude], 18);
+        showElevationReading(pos.coords.altitude, pos.coords.altitudeAccuracy);
+      },
       () => showToast("Couldn't get your location."),
       { enableHighAccuracy: true, timeout: 10000 }
     );
