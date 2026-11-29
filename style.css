@@ -72,7 +72,7 @@ html, body {
 /* Results panel grows by two rows for Application tracking (area covered,
    runtime, speed); lift the action bar so it never overlaps those rows. */
 .action-bar.tall-results {
-  bottom: calc(190px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(236px + env(safe-area-inset-bottom, 0px));
 }
 
 .action-bar button {

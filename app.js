@@ -117,17 +117,22 @@
 
   function measurementKmlPlacemark(m) {
     const isLine = m.shapeType === "path" || m.shapeType === "application";
-    const coords = m.points.map(p => `${p.lng},${p.lat},0`);
+    const hasElev = hasElevationData(m.points);
+    // Google Earth ignores a coordinate's altitude entirely unless told
+    // otherwise (the default altitudeMode drapes everything on the ground).
+    const altitudeMode = hasElev ? "<altitudeMode>absolute</altitudeMode>" : "";
+    const coords = m.points.map(p => `${p.lng},${p.lat},${hasElev && typeof p.ele === "number" ? p.ele : 0}`);
     if (!isLine) coords.push(coords[0]); // KML requires a closed ring
     const geometry = isLine
-      ? `<LineString><tessellate>1</tessellate><coordinates>${coords.join(" ")}</coordinates></LineString>`
-      : `<Polygon><outerBoundaryIs><LinearRing><coordinates>${coords.join(" ")}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
+      ? `<LineString>${altitudeMode}<tessellate>1</tessellate><coordinates>${coords.join(" ")}</coordinates></LineString>`
+      : `<Polygon>${altitudeMode}<outerBoundaryIs><LinearRing><coordinates>${coords.join(" ")}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
     const date = new Date(m.savedAt).toLocaleString();
-    const metrics = m.shapeType === "application"
+    let metrics = m.shapeType === "application"
       ? `${formatArea(m.areaM2)} covered · ${formatLength(m.perimeterM)} · ${formatDuration(m.runtimeSec || 0)} · ${formatSpeed(m.avgSpeedMps || 0)}`
       : m.shapeType === "path"
       ? formatLength(m.perimeterM)
       : `${formatArea(m.areaM2)} · ${formatLength(m.perimeterM)}`;
+    if (hasElev) metrics += ` · ↑${formatLength(m.elevGainM || 0)} ↓${formatLength(m.elevLossM || 0)}`;
     return `<Placemark><name>${escapeXml(m.label || date)}</name>` +
       `<description>${escapeXml(`${metrics} · ${date}`)}</description>` +
       `<Style><LineStyle><color>ff3bebff</color><width>3</width></LineStyle>` +
@@ -508,6 +513,26 @@
     return total;
   }
 
+  // Elevation only ever comes from a live GPS fix (Geolocation's
+  // coords.altitude), never from a manually-tapped draw point, so most
+  // shapes simply won't have it — these two helpers let every display site
+  // skip the elevation row entirely rather than showing a false "0 ft".
+  function hasElevationData(points) {
+    return points.filter(p => typeof p.ele === "number" && isFinite(p.ele)).length >= 2;
+  }
+
+  // Total ascent/descent (not a net signed change) — the conventional way
+  // hiking/cycling apps report elevation for a track.
+  function elevationStats(points) {
+    const withEle = points.filter(p => typeof p.ele === "number" && isFinite(p.ele));
+    let gainM = 0, lossM = 0;
+    for (let i = 1; i < withEle.length; i++) {
+      const delta = withEle[i].ele - withEle[i - 1].ele;
+      if (delta > 0) gainM += delta; else lossM += -delta;
+    }
+    return { gainM, lossM };
+  }
+
   function formatArea(m2) {
     const u = AREA_UNITS[settings.areaUnit];
     const v = m2 * u.factor;
@@ -759,11 +784,14 @@
 
     const isPath = isPathShape();
     const application = isApplicationShape();
+    const hasElev = hasElevationData(points);
     document.getElementById("area-row").classList.toggle("hidden", isPath);
+    document.getElementById("elevation-row").classList.toggle("hidden", !hasElev);
     document.getElementById("runtime-row").classList.toggle("hidden", !application);
     document.getElementById("speed-row").classList.toggle("hidden", !application);
-    drawActions.classList.toggle("tall-results", application);
-    recordActions.classList.toggle("tall-results", application);
+    const tall = application || hasElev;
+    drawActions.classList.toggle("tall-results", tall);
+    recordActions.classList.toggle("tall-results", tall);
 
     document.getElementById("result-area-label").textContent = application ? "Area Covered" : "Area";
     document.getElementById("result-perimeter-label").textContent =
@@ -782,6 +810,12 @@
     document.getElementById("result-perimeter").textContent = formatLength(dist);
     document.getElementById("result-points").textContent =
       `${points.length} point${points.length === 1 ? "" : "s"}`;
+
+    if (hasElev) {
+      const elev = elevationStats(points);
+      document.getElementById("result-elevation").textContent =
+        `↑${formatLength(elev.gainM)}  ↓${formatLength(elev.lossM)}`;
+    }
 
     if (application) {
       const runtimeSec = mode === "record" ? liveRuntimeSeconds() : (editingRuntimeSec || 0);
@@ -973,9 +1007,9 @@
     releaseWakeLock();
   });
 
-  function maybeRecordPoint(lat, lng) {
+  function maybeRecordPoint(lat, lng, ele) {
     if (!(mode === "record" && recording && !paused)) return;
-    recordPoints.push({ lat, lng });
+    recordPoints.push({ lat, lng, ele: (typeof ele === "number" && isFinite(ele)) ? ele : null });
     renderAllShapes();
     updateResults();
   }
@@ -1186,6 +1220,10 @@
     } else {
       saveSummaryEl.textContent = `${formatArea(polygonAreaM2(points))} · ${formatLength(dist)} · ${points.length} points`;
     }
+    if (hasElevationData(points)) {
+      const elev = elevationStats(points);
+      saveSummaryEl.textContent += ` · ↑${formatLength(elev.gainM)} ↓${formatLength(elev.lossM)}`;
+    }
     saveModal.classList.remove("hidden");
   }
 
@@ -1216,7 +1254,7 @@
       mode,
       shapeType,
       label,
-      points: points.map(p => ({ lat: p.lat, lng: p.lng })),
+      points: points.map(p => ({ lat: p.lat, lng: p.lng, ele: typeof p.ele === "number" ? p.ele : null })),
       areaM2: closed ? polygonAreaM2(points) : 0,
       perimeterM: dist
     };
@@ -1229,6 +1267,11 @@
       record.avgSpeedMps = mode === "record"
         ? (runtimeSec > 0 ? dist / runtimeSec : 0)
         : (editingAvgSpeedMps || 0);
+    }
+    if (hasElevationData(points)) {
+      const elev = elevationStats(points);
+      record.elevGainM = elev.gainM;
+      record.elevLossM = elev.lossM;
     }
     if (wasEditing) {
       const farmNode = library.farms[editingRef.farm];
@@ -1384,7 +1427,7 @@
   function viewMeasurement(m, pathArr) {
     browseModal.classList.add("hidden");
 
-    drawPoints = m.points.map(p => ({ lat: p.lat, lng: p.lng }));
+    drawPoints = m.points.map(p => ({ lat: p.lat, lng: p.lng, ele: typeof p.ele === "number" ? p.ele : null }));
     drawShapeType = m.shapeType === "path" ? "path" : m.shapeType === "application" ? "application" : "area";
     editingRef = { farm: pathArr[0], field: pathArr[1], block: pathArr[2], id: m.id, label: m.label || "" };
     editingImplementWidthM = m.implementWidthM || 0;
@@ -1473,7 +1516,7 @@
   }
 
   function onPosition(pos) {
-    const { latitude, longitude, accuracy } = pos.coords;
+    const { latitude, longitude, accuracy, altitude } = pos.coords;
     setCompassQuality(accuracy);
     if (!userMarker) {
       userMarker = L.circleMarker([latitude, longitude], {
@@ -1486,7 +1529,7 @@
       hasInitialCenter = true;
       map.setView([latitude, longitude], 18);
     }
-    maybeRecordPoint(latitude, longitude);
+    maybeRecordPoint(latitude, longitude, altitude);
   }
 
   function onPositionError() {
