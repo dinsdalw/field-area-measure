@@ -251,14 +251,14 @@
       subdomains: null,
       maxZoom: 20,
       attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics",
-      avgTileBytes: 20000
+      avgTileBytes: 13000 // after the download-time WebP/JPEG recompression below
     },
     street: {
       template: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
       subdomains: ["a", "b", "c"],
       maxZoom: 19,
       attribution: "&copy; OpenStreetMap contributors",
-      avgTileBytes: 8000
+      avgTileBytes: 7000 // flat-colored map tiles recompress less than photographic imagery
     }
   };
 
@@ -273,6 +273,44 @@
   }
 
   function tileId(layer, z, x, y) { return `${layer}/${z}/${x}/${y}`; }
+
+  // Re-encodes a downloaded tile at a smaller size before it's cached, since
+  // this only ever runs once per tile (at download time) rather than on
+  // every read — WebP beats JPEG's compression for photographic imagery at
+  // matching visual quality, with no change to tile resolution or the zoom
+  // levels downloaded (so none of this affects on-screen sharpness).
+  let webpEncodeSupported = null;
+  function supportsWebpEncode() {
+    if (webpEncodeSupported === null) {
+      try {
+        const c = document.createElement("canvas");
+        c.width = c.height = 1;
+        webpEncodeSupported = c.toDataURL("image/webp").indexOf("data:image/webp") === 0;
+      } catch (e) {
+        webpEncodeSupported = false;
+      }
+    }
+    return webpEncodeSupported;
+  }
+
+  async function recompressTileBlob(blob) {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext("2d").drawImage(bitmap, 0, 0);
+      if (bitmap.close) bitmap.close();
+      const mime = supportsWebpEncode() ? "image/webp" : "image/jpeg";
+      const quality = mime === "image/webp" ? 0.75 : 0.6;
+      const outBlob = await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
+      // Flat-colored map tiles sometimes re-encode larger under lossy
+      // compression than the original PNG — only keep the result if it helps.
+      return (outBlob && outBlob.size > 0 && outBlob.size < blob.size) ? outBlob : blob;
+    } catch (e) {
+      return blob; // decoding/encoding unsupported or failed — keep the original
+    }
+  }
 
   function formatBytes(bytes) {
     if (bytes < 1024) return `${bytes} B`;
@@ -1771,7 +1809,7 @@
       try {
         const res = await fetch(buildTileUrl(def, t.z, t.x, t.y), { mode: "cors" });
         if (!res.ok) throw new Error("bad status");
-        const blob = await res.blob();
+        const blob = await recompressTileBlob(await res.blob());
         await putTile(key, t.z, t.x, t.y, blob);
         bytes += blob.size;
       } catch (e) {
