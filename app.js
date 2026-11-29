@@ -28,6 +28,7 @@
     lengthUnit: "feet",
     basemap: "satellite",
     rotateCompass: true,
+    autoPauseOnBackground: true,
     offlineRetentionDays: 365,        // "forever" or a day count
     offlineMaxBytes: 1073741824       // 1 GB
   };
@@ -50,6 +51,8 @@
   let pauseStartedAt = null;  // ms epoch when the current pause began, else null
   let recordEndTime = null;   // ms epoch when Finish was pressed; runtime freezes here
   let wakeLock = null;        // Screen Wake Lock while recording, so the phone doesn't sleep
+  let autoPausedPending = false; // true from an auto-pause until the user answers the return alert
+  let backgroundedAt = null;  // ms epoch when the app was hidden, for the alert's duration message
   let watchId = null;
   let lastAccuracyM = null;
   let deviceHeadingDeg = null;
@@ -858,12 +861,57 @@
     }
   }
 
-  // A hidden/backgrounded tab auto-releases the wake lock; re-acquire it if
-  // we come back while still (or again) recording.
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && recording && !wakeLock) {
-      requestWakeLock();
+  function resumeRecording() {
+    if (pauseStartedAt) {
+      recordPausedMs += Date.now() - pauseStartedAt;
+      pauseStartedAt = null;
     }
+    paused = false;
+    setRecordButtons();
+    updateResults();
+  }
+
+  const autoPauseModal = document.getElementById("auto-pause-modal");
+  const autoPauseMessageEl = document.getElementById("auto-pause-message");
+
+  // A hidden/backgrounded tab (a call, switching apps, the screen locking —
+  // the Page Visibility API can't tell us which) auto-releases the wake
+  // lock and stalls GPS updates. We re-acquire the lock either way; if
+  // auto-pause is on and a recording was actively running, we also pause it
+  // so Runtime/Avg Speed don't silently absorb the gap, and ask on return
+  // whether to resume from the current spot or stay paused.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (settings.autoPauseOnBackground && mode === "record" && recording && !paused) {
+        paused = true;
+        pauseStartedAt = Date.now();
+        autoPausedPending = true;
+        backgroundedAt = Date.now();
+        setRecordButtons();
+      }
+      return;
+    }
+    // visible again
+    if (recording && !wakeLock) requestWakeLock();
+    if (mode === "record") updateResults();
+    if (autoPausedPending) {
+      const gapSec = backgroundedAt ? (Date.now() - backgroundedAt) / 1000 : 0;
+      autoPauseMessageEl.textContent =
+        `The recording was auto-paused while the app was in the background for ${formatDuration(gapSec)}.`;
+      autoPauseModal.classList.remove("hidden");
+    }
+  });
+
+  document.getElementById("btn-autopause-resume").addEventListener("click", () => {
+    autoPausedPending = false;
+    autoPauseModal.classList.add("hidden");
+    resumeRecording();
+  });
+
+  document.getElementById("btn-autopause-stay").addEventListener("click", () => {
+    autoPausedPending = false;
+    autoPauseModal.classList.add("hidden");
+    showToast("Still paused — tap Resume when you're back in position.");
   });
 
   recStart.addEventListener("click", () => {
@@ -875,6 +923,8 @@
     recordPausedMs = 0;
     pauseStartedAt = null;
     recordEndTime = null;
+    autoPausedPending = false;
+    backgroundedAt = null;
     setEditMode(false);
     setRecordButtons();
     updateResults();
@@ -891,14 +941,7 @@
     showToast("Paused. Resume to continue — the gap will be a straight line.");
   });
 
-  recResume.addEventListener("click", () => {
-    if (pauseStartedAt) {
-      recordPausedMs += Date.now() - pauseStartedAt;
-      pauseStartedAt = null;
-    }
-    paused = false;
-    setRecordButtons();
-  });
+  recResume.addEventListener("click", resumeRecording);
 
   recFinish.addEventListener("click", () => {
     recording = false;
@@ -921,6 +964,9 @@
     recordPausedMs = 0;
     pauseStartedAt = null;
     recordEndTime = null;
+    autoPausedPending = false;
+    backgroundedAt = null;
+    autoPauseModal.classList.add("hidden");
     setEditMode(false);
     setRecordButtons();
     updateResults();
@@ -1515,12 +1561,14 @@
   const unitLengthSel = document.getElementById("unit-length");
   const basemapSel = document.getElementById("unit-basemap");
   const rotateToggle = document.getElementById("toggle-compass-heading");
+  const autoPauseToggle = document.getElementById("toggle-auto-pause");
 
   function syncSettingsUI() {
     unitAreaSel.value = settings.areaUnit;
     unitLengthSel.value = settings.lengthUnit;
     basemapSel.value = settings.basemap;
     rotateToggle.checked = settings.rotateCompass;
+    autoPauseToggle.checked = settings.autoPauseOnBackground;
     document.getElementById("offline-retention").value = String(settings.offlineRetentionDays);
     document.getElementById("offline-max-storage").value = String(settings.offlineMaxBytes);
     refreshOfflineUsageUI();
@@ -1558,6 +1606,11 @@
     settings.rotateCompass = rotateToggle.checked;
     saveSettings();
     applyCompassRotation();
+  });
+
+  autoPauseToggle.addEventListener("change", () => {
+    settings.autoPauseOnBackground = autoPauseToggle.checked;
+    saveSettings();
   });
 
   const offlineRetentionSel = document.getElementById("offline-retention");

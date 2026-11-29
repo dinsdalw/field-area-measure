@@ -137,6 +137,11 @@
         <input type="checkbox" id="toggle-compass-heading" checked />
       </div>
 
+      <div class="field-row">
+        <label for="toggle-auto-pause">Auto-pause recording if the app is backgrounded (e.g. a call)</label>
+        <input type="checkbox" id="toggle-auto-pause" checked />
+      </div>
+
       <h3 class="settings-subhead">Offline Maps</h3>
 
       <label class="field-label" for="offline-retention">Keep cached maps for</label>
@@ -231,6 +236,20 @@
       <div class="modal-buttons">
         <button id="btn-implement-width-cancel" class="secondary">Cancel</button>
         <button id="btn-implement-width-start">Start Recording</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-pause-on-background alert -->
+  <div id="auto-pause-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Recording Auto-Paused</h2>
+      <p id="auto-pause-message" class="field-label" style="margin-top:0;">
+        The recording was auto-paused while the app was in the background.
+      </p>
+      <div class="modal-buttons">
+        <button id="btn-autopause-stay" class="secondary">Stay Paused</button>
+        <button id="btn-autopause-resume">Resume from Here</button>
       </div>
     </div>
   </div>
